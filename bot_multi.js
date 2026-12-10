@@ -856,6 +856,19 @@ app.post('/api/login', (req, res) => {
   else res.status(401).json({ error: 'Code incorrect' });
 });
 
+// Page de controle pour un service de surveillance externe (UptimeRobot...) : 200 si
+// WhatsApp est connecte, 503 sinon -> e-mail d'alerte a l'operateur. Publique (pas de
+// mot de passe) : ne renvoie RIEN d'autre que l'etat de connexion. Tolerance de 3 min
+// pour ne pas alerter sur une simple reconnexion ou un redeploiement (~30 s).
+const SANTE_TOLERANCE_MS = 3 * 60 * 1000;
+app.get('/api/sante', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const coupureMs = waConnecte || !waDeconnecteDepuis ? 0 : Date.now() - waDeconnecteDepuis;
+  if (waConnecte) return res.status(200).send('OK - WhatsApp connecte');
+  if (coupureMs < SANTE_TOLERANCE_MS) return res.status(200).send('OK - reconnexion WhatsApp en cours');
+  res.status(503).send('ALERTE - WhatsApp deconnecte depuis ' + Math.round(coupureMs / 60000) + ' min');
+});
+
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/api/etat', requireAuth, (req, res) => res.json(state));
 app.get('/api/clients', requireAuth, (req, res) => res.json(clientsOdoo));
@@ -1271,7 +1284,8 @@ let sock = null;
 let resetWhatsAppEnCours = false;
 let waVersionCache = null;
 let waConnecte = false;
-let waGeneration = 0;          // incremente a chaque (re)demarrage : invalide les anciennes sockets
+let waDeconnecteDepuis = Date.now();   // debut de la coupure en cours (null si connecte), pour /api/sante
+let waGeneration = 0;         // incremente a chaque (re)demarrage : invalide les anciennes sockets
 let waReconnectTimer = null;   // un seul timer de reconnexion a la fois
 let waEchecsConsecutifs = 0;   // pour le backoff
 
@@ -1397,6 +1411,7 @@ async function demarrerWhatsApp() {
     if (connection === 'open') {
       dernierQrCode = null;
       waConnecte = true;
+      waDeconnecteDepuis = null;
       waEchecsConsecutifs = 0;
       const numero = sock.user?.id?.split(':')[0] || sock.user?.id || '?';
       console.log('\nBot connecte ! Numero :', numero);
@@ -1414,6 +1429,7 @@ async function demarrerWhatsApp() {
 
     if (connection === 'close') {
       waConnecte = false;
+      if (!waDeconnecteDepuis) waDeconnecteDepuis = Date.now();
       io.emit('whatsapp_disconnected');
       const code = lastDisconnect?.error?.output?.statusCode;
       const deconnecteVolontairement = code === DisconnectReason.loggedOut;
