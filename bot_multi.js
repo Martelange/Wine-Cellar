@@ -5,7 +5,7 @@
 
 require('dotenv').config();
 
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage, fetchLatestBaileysVersion, proto } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage, fetchLatestBaileysVersion, fetchLatestWaWebVersion, proto } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const express = require('express');
 const http = require('http');
@@ -1174,20 +1174,27 @@ let waGeneration = 0;          // incremente a chaque (re)demarrage : invalide l
 let waReconnectTimer = null;   // un seul timer de reconnexion a la fois
 let waEchecsConsecutifs = 0;   // pour le backoff
 
-// Version du protocole WhatsApp Web. La version embarquee par Baileys rc13 est
-// trop vieille et se fait refuser (code 405) -> on recupere la version courante.
-// Fallback : une version connue bonne (sept. 2026), plus recente que celle de rc13.
+// Version du protocole WhatsApp Web. Une version perimee fait refuser la connexion
+// (code 405, aucun QR). Ordre : version publiee par web.whatsapp.com, puis celle du
+// depot Baileys, puis une valeur en dur connue bonne (02/12/2026). Sur 405, le cache
+// est vide et la version relue a la tentative suivante (coupure du 01-02/12/2026,
+// meme correctif que les bots Craft et CKR).
+const WA_FALLBACK_VERSION = [2, 3000, 1056889660];
 async function obtenirVersionWA() {
   if (waVersionCache) return waVersionCache;
-  try {
-    const { version, isLatest } = await fetchLatestBaileysVersion();
-    console.log('Version WhatsApp Web :', version.join('.'), isLatest ? '(a jour)' : '(pas la plus recente)');
-    waVersionCache = version;
-    return version;
-  } catch (e) {
-    console.log('Recuperation version WA echouee (' + (e && e.message) + '), fallback 2.3000.1043857760');
-    return [2, 3000, 1043857760];
+  for (const [src, fetcher] of [['web.whatsapp.com', fetchLatestWaWebVersion], ['Baileys', fetchLatestBaileysVersion]]) {
+    try {
+      const { version, isLatest, error } = await fetcher();
+      if (error || !isLatest) throw error || new Error('version non a jour');
+      console.log('Version WhatsApp Web :', version.join('.'), '(source ' + src + ')');
+      waVersionCache = version;
+      return version;
+    } catch (e) {
+      console.log('Recuperation version WA echouee via ' + src + ' (' + ((e && e.message) || e) + ')');
+    }
   }
+  console.log('Version WA : fallback ' + WA_FALLBACK_VERSION.join('.'));
+  return WA_FALLBACK_VERSION;   // pas mis en cache : on reessaie a la prochaine tentative
 }
 
 // Planifie UNE reconnexion (jamais plusieurs en parallele), avec backoff.
@@ -1310,6 +1317,7 @@ async function demarrerWhatsApp() {
       const code = lastDisconnect?.error?.output?.statusCode;
       const deconnecteVolontairement = code === DisconnectReason.loggedOut;
       console.log('WhatsApp deconnecte. Code :', code);
+      if (code === 405) waVersionCache = null;   // version WA refusee : la relire avant de reessayer
       if (deconnecteVolontairement) {
         console.log('Session invalidee (loggedOut) — cliquer "Reconnecter WhatsApp" pour un nouveau QR');
         io.emit('whatsapp_loggedout');
