@@ -200,16 +200,24 @@
         <button class="btn btn-start" id="btn-start" onclick="lancerVente()">⚡ Lancer la vente maintenant</button>
 
         <div class="prog-box">
-          <label>⏰ Programmer la vente</label>
-          <div style="display:grid;grid-template-columns:1fr auto;gap:8px;align-items:end;margin-top:6px;">
+          <label>📅 Campagnes de ventes programmées</label>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px;">
             <div>
-              <label>Heure de lancement</label>
-              <input type="time" id="heure-programmee">
+              <label>Date et heure</label>
+              <input type="datetime-local" id="heure-programmee">
             </div>
-            <button onclick="programmerVente()" style="background:#5c3317;border:none;color:#f5e6d0;border-radius:6px;padding:7px 14px;cursor:pointer;white-space:nowrap;">Programmer</button>
+            <div>
+              <label>Groupe</label>
+              <select id="groupe-campagne"></select>
+            </div>
           </div>
-          <div id="prog-status" style="display:none;margin-top:8px;font-size:.82rem;color:#f5c842;"></div>
-          <button id="btn-annuler-prog" onclick="annulerProgrammation()" style="display:none;background:none;border:none;color:#f44336;font-size:.78rem;cursor:pointer;margin-top:4px;">✕ Annuler</button>
+          <button onclick="programmerVente()" style="width:100%;margin-top:8px;background:#5c3317;border:none;color:#f5e6d0;border-radius:6px;padding:8px 14px;cursor:pointer;">📅 Programmer la vente du formulaire</button>
+          <div style="font-size:.72rem;color:#8a5a3a;margin-top:6px;line-height:1.4;">Les vins et textes du formulaire sont enregistrés tels quels. Si une vente tourne encore à l'heure prévue, elle est clôturée automatiquement (sans message dans le groupe) et archivée.</div>
+          <div id="campagnes-liste" style="margin-top:10px;display:flex;flex-direction:column;gap:6px;"></div>
+          <details id="archives-box" style="margin-top:10px;" ontoggle="if(this.open)chargerArchives()">
+            <summary style="cursor:pointer;font-size:.78rem;color:#c9956a;">📦 Ventes passées (archives)</summary>
+            <div id="archives-liste" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;"></div>
+          </details>
         </div>
 
         <button class="btn btn-stocks" onclick="envoyerStocks()">📊 Envoyer l'état des stocks</button>
@@ -481,27 +489,27 @@ function renderVins() {
       <div class="vin-grid">
         <div>
           <label>Prix (€ excl. TVA) *</label>
-          <input type="number" value="${vin.prix||''}" placeholder="12" min="0" step="0.01" oninput="vins[${i}].prix=this.value">
+          <input type="number" value="${esc(vin.prix||'')}" placeholder="12" min="0" step="0.01" oninput="vins[${i}].prix=this.value">
         </div>
         <div>
           <label>Stock *</label>
-          <input type="number" value="${vin.stock||''}" placeholder="90" min="1" oninput="vins[${i}].stock=this.value">
+          <input type="number" value="${esc(vin.stock||'')}" placeholder="90" min="1" oninput="vins[${i}].stock=this.value">
         </div>
       </div>
       <div class="vin-grid">
         <div>
           <label>Min / commande</label>
-          <input type="number" value="${vin.min||''}" placeholder="—" min="1" oninput="vins[${i}].min=this.value">
+          <input type="number" value="${esc(vin.min||'')}" placeholder="—" min="1" oninput="vins[${i}].min=this.value">
         </div>
         <div>
           <label>Max / client</label>
-          <input type="number" value="${vin.max||''}" placeholder="—" min="1" oninput="vins[${i}].max=this.value">
+          <input type="number" value="${esc(vin.max||'')}" placeholder="—" min="1" oninput="vins[${i}].max=this.value">
         </div>
       </div>
       <div>
         <label>ID Produit Odoo</label>
         <div style="display:grid;grid-template-columns:1fr auto;gap:6px;">
-          <input type="text" value="${vin.odooId||''}" placeholder="ex: 1042" id="odoo-id-${i}" oninput="vins[${i}].odooId=this.value">
+          <input type="text" value="${esc(vin.odooId||'')}" placeholder="ex: 1042" id="odoo-id-${i}" oninput="vins[${i}].odooId=this.value">
           <button onclick="rechercherProduitOdoo(${i})" style="background:#5c3317;border:none;color:#f5e6d0;border-radius:6px;padding:6px 10px;cursor:pointer;white-space:nowrap;font-size:.78rem;">🔍 Odoo</button>
         </div>
         <div id="odoo-results-${i}" style="display:none;background:#1a0a00;border:1px solid #5c3317;border-radius:6px;margin-top:4px;max-height:150px;overflow-y:auto;"></div>
@@ -513,7 +521,6 @@ function renderVins() {
 // ── DASHBOARD ─────────────────────────────────────────────────
 let state = null;
 let socket = null;
-let timerProgrammation = null;
 
 function afficherDashboard() {
   document.getElementById('login-screen').style.display='none';
@@ -537,22 +544,17 @@ function initDashboard() {
     el.style.display='block';
     el.textContent='⚠️ '+suspects.length+' doublon(s) détecté(s) — vérifiez les lignes marquées';
   });
-  socket.on('programmation_status', data=>{
-    if(data && data.heureISO) afficherStatutProgrammation(data.heureISO);
-    else {
-      document.getElementById('prog-status').style.display='none';
-      document.getElementById('btn-annuler-prog').style.display='none';
-      if(countdownInterval){ clearInterval(countdownInterval); countdownInterval=null; }
-    }
-  });
-  socket.on('vente_lancee_auto', ()=>{
-    document.getElementById('prog-status').style.display='none';
-    document.getElementById('btn-annuler-prog').style.display='none';
-  });
-
-  // Récupérer la programmation existante au chargement
-  authFetch('/api/programmation').then(r=>r.json()).then(d=>{
-    if(d && d.heureISO) afficherStatutProgrammation(d.heureISO);
+  socket.on('campagnes', liste=>{ campagnes=Array.isArray(liste)?liste:[]; renderCampagnes(); });
+  socket.on('archives', renderArchives);
+  socket.on('vente_lancee_auto', info=>{
+    // A4 : une campagne programmée vient de partir
+    chargerGroupes();
+    document.getElementById('cmd-body').innerHTML='';
+    document.getElementById('empty-cmd').style.display='block';
+    document.getElementById('cmd-table').style.display='none';
+    const w=document.getElementById('warn-msg');
+    w.textContent='📅 Campagne programmée lancée'+(info&&info.venteCloturee?' — la vente précédente a été clôturée et archivée':'')+(info&&info.envoye===false?' — ⚠️ annonce NON envoyée dans le groupe':'');
+    w.style.display='block'; setTimeout(()=>w.style.display='none',15000);
   });
   socket.on('whatsapp_ready', ()=>{
     document.getElementById('wa-dot').className='dot active';
@@ -1103,7 +1105,7 @@ function lancerVente() {
   const grp = libelleGroupeActif();
   let msg;
   if(state&&state.venteActive){
-    msg = '⚠️ Une vente est déjà en cours !\n\nRelancer quand même dans le groupe « '+grp+' » ?';
+    msg = '⚠️ Une vente est déjà en cours !\n\nElle sera clôturée et archivée. Lancer la nouvelle vente dans le groupe « '+grp+' » ?';
   } else if(groupeActifEstPrincipal()){
     msg = '⚠️ Lancer la vente dans le GROUPE PRINCIPAL (« '+grp+' ») ?\n\n'
         + 'C\'est le vrai groupe clients. Pour un test, ferme cette fenêtre et bascule d\'abord sur « Test » (bouton « Changer »).';
@@ -1129,56 +1131,157 @@ function envoyerVente() {
     });
 }
 
-// ── PROGRAMMATION ─────────────────────────────────────────────
-// ── PROGRAMMATION CÔTÉ SERVEUR ────────────────────────────────
+// ── CAMPAGNES PROGRAMMÉES ─────────────────────────────────────
+// Affichage via createElement + textContent uniquement (règle D8/P4).
+let campagnes = [];
+let countdownInterval = null;
+const STATUTS_CAMPAGNE = { lancee:'✅ Lancée', manquee:'⏭️ Non lancée', echec:'❌ Échec', lancement:'⏳ Lancement…' };
+
+function dateCampagne(iso) {
+  return new Date(iso).toLocaleString('fr-BE', {timeZone:'Europe/Brussels', weekday:'short', day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit'});
+}
+function libelleGroupe(id) {
+  const g = groupesDisponibles.find(x => x.id === id);
+  return g ? g.label : (id ? id.slice(0,18)+'…' : '?');
+}
+function el(tag, style, texte) {
+  const e = document.createElement(tag);
+  if (style) e.style.cssText = style;
+  if (texte != null) e.textContent = texte;
+  return e;
+}
+function remplirSelectGroupeCampagne() {
+  const sel = document.getElementById('groupe-campagne');
+  if (!sel) return;
+  sel.innerHTML = '';
+  groupesDisponibles.forEach(g => {
+    const o = document.createElement('option');
+    o.value = g.id; o.textContent = g.label;
+    if (g.id === groupeActifId) o.selected = true;
+    sel.appendChild(o);
+  });
+}
+
+function chargerCampagnes() {
+  authFetch('/api/campagnes').then(r=>r.json()).then(l=>{ campagnes=Array.isArray(l)?l:[]; renderCampagnes(); }).catch(()=>{});
+}
+
 function programmerVente() {
   if(vins.length===0) return alert('Ajoute au moins un vin avant de programmer !');
-  const heure=document.getElementById('heure-programmee').value;
-  if(!heure) return alert('Choisis une heure !');
-  const maintenant=new Date();
-  const [h,m]=heure.split(':').map(Number);
-  const cible=new Date(); cible.setHours(h,m,0,0);
-  if(cible<=maintenant) cible.setDate(cible.getDate()+1);
-  const delaiMin=Math.round((cible-maintenant)/60000);
-  const grp = libelleGroupeActif();
-  const alerteGrp = groupeActifEstPrincipal() ? '\n\n⚠️ GROUPE PRINCIPAL (vrai groupe clients)' : '';
-  if(!confirm('⏰ Programmer la vente à '+heure+' dans le groupe « '+grp+' » ?\n(dans '+(delaiMin<60?delaiMin+' min':Math.floor(delaiMin/60)+'h'+delaiMin%60+'min')+')'+alerteGrp)) return;
-
+  const val=document.getElementById('heure-programmee').value;
+  if(!val) return alert('Choisis une date et une heure !');
+  const cible=new Date(val);
+  if(isNaN(cible) || cible<=new Date()) return alert('Cette date est déjà passée.');
+  const groupeId=document.getElementById('groupe-campagne').value;
+  if(!groupesDisponibles.some(g=>g.id===groupeId)) return alert('Choisis un groupe WhatsApp.');
+  const grp=libelleGroupe(groupeId);
+  let msg='📅 Programmer cette vente le '+dateCampagne(cible.toISOString())+'\ndans le groupe « '+grp+' » ?\n\n'
+    +vins.length+' vin(s) : '+vins.map((v,i)=>String.fromCharCode(65+i)+'. '+(v.nom||'?')).join(', ')
+    +'\n\nSi une vente est encore en cours à ce moment-là, elle sera clôturée automatiquement.';
+  if(/principal/i.test(grp)) msg+='\n\n⚠️ GROUPE PRINCIPAL (vrai groupe clients)';
+  if(!confirm(msg)) return;
   const texteLibre=document.getElementById('texte-libre').value.trim();
   const texteFin=document.getElementById('texte-fin').value.trim();
-  authFetch('/api/programmer-vente',{
+  authFetch('/api/campagnes',{
     method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({ heureISO: cible.toISOString(), texteLibre, texteFin, vins })
+    body: JSON.stringify({ heureISO: cible.toISOString(), groupeId, texteLibre, texteFin, vins })
   }).then(r=>r.json()).then(d=>{
-    if(d.ok) afficherStatutProgrammation(cible.toISOString());
+    if(d.ok){ document.getElementById('heure-programmee').value=''; chargerCampagnes(); }
     else alert('Erreur : '+(d.error||'inconnue'));
-  });
+  }).catch(()=>alert('Erreur réseau'));
 }
 
-function annulerProgrammation() {
-  authFetch('/api/annuler-programmation',{method:'POST'}).then(()=>{
-    document.getElementById('prog-status').style.display='none';
-    document.getElementById('btn-annuler-prog').style.display='none';
-    document.getElementById('heure-programmee').value='';
-    if(countdownInterval) { clearInterval(countdownInterval); countdownInterval=null; }
-  });
+function annulerCampagne(c) {
+  const q = c.statut==='programmee'
+    ? 'Annuler la campagne du '+dateCampagne(c.heureISO)+' (groupe « '+libelleGroupe(c.groupeId)+' ») ?'
+    : 'Retirer cette ligne de l\'historique ?';
+  if(!confirm(q)) return;
+  authFetch('/api/campagnes/'+encodeURIComponent(c.id),{method:'DELETE'}).then(r=>r.json()).then(d=>{
+    if(!d.ok) alert('Erreur : '+(d.error||'inconnue'));
+    chargerCampagnes();
+  }).catch(()=>alert('Erreur réseau'));
 }
 
-let countdownInterval = null;
+function chargerCampagneDansFormulaire(c) {
+  if(vins.length>0 && !confirm('Remplacer les vins et textes du formulaire par ceux de cette campagne ?')) return;
+  document.getElementById('texte-libre').value=c.texteLibre||'';
+  document.getElementById('texte-fin').value=(typeof c.texteFin==='string')?c.texteFin:TEXTE_FIN_DEFAUT;
+  vins=[];
+  (c.vins||[]).forEach(v=>vins.push({nom:v.nom||'',type:v.type||'',prix:v.prix||'',contenant:v.contenant||'bouteille',stock:v.stock||'',min:v.min||'',max:v.max||'',odooId:v.odooId||''}));
+  renderVins();
+  alert('Campagne chargée dans le formulaire.\n\nPour la modifier : corrige les vins, programme-la à nouveau, puis annule l\'ancienne.');
+}
 
-function afficherStatutProgrammation(heureISO) {
-  const cible = new Date(heureISO);
-  const heure = cible.toLocaleTimeString('fr-BE', {hour:'2-digit',minute:'2-digit'});
-  const status=document.getElementById('prog-status');
-  status.style.display='block';
-  document.getElementById('btn-annuler-prog').style.display='block';
+function renderCampagnes() {
+  const box=document.getElementById('campagnes-liste');
+  if(!box) return;
+  box.innerHTML='';
+  if(countdownInterval){ clearInterval(countdownInterval); countdownInterval=null; }
+  const prog=campagnes.filter(c=>c.statut==='programmee').sort((a,b)=>new Date(a.heureISO)-new Date(b.heureISO));
+  const passees=campagnes.filter(c=>c.statut!=='programmee').sort((a,b)=>new Date(b.heureISO)-new Date(a.heureISO)).slice(0,5);
+  if(prog.length===0) box.appendChild(el('div','font-size:.78rem;color:#8a5a3a;font-style:italic;','Aucune campagne programmée'));
+  prog.forEach((c,idx)=>{
+    const principal=/principal/i.test(libelleGroupe(c.groupeId));
+    const carte=el('div','background:#2a1a0e;border:1px solid '+(principal?'#c62828':'#2e7d32')+';border-radius:8px;padding:8px 10px;');
+    const haut=el('div','display:flex;justify-content:space-between;align-items:center;gap:6px;');
+    haut.appendChild(el('strong','font-size:.85rem;color:#f5e6d0;','📅 '+dateCampagne(c.heureISO)));
+    haut.appendChild(el('span','font-size:.72rem;font-weight:600;color:'+(principal?'#ef9a9a':'#81c784')+';','💬 '+libelleGroupe(c.groupeId)));
+    carte.appendChild(haut);
+    if(idx===0){ const cd=el('div','font-size:.78rem;color:#f5c842;margin-top:2px;'); cd.id='campagne-countdown'; carte.appendChild(cd); }
+    carte.appendChild(el('div','font-size:.75rem;color:#c9956a;margin-top:4px;',(c.vins||[]).map((v,i)=>String.fromCharCode(65+i)+'. '+(v.nom||'?')+(v.stock?' ('+v.stock+')':'')).join(' · ')));
+    const actions=el('div','display:flex;gap:8px;margin-top:6px;');
+    const bCharger=el('button','background:none;border:1px solid #5c3317;color:#c9956a;border-radius:6px;padding:3px 8px;cursor:pointer;font-size:.72rem;','✏️ Charger dans le formulaire');
+    bCharger.onclick=()=>chargerCampagneDansFormulaire(c);
+    const bAnnuler=el('button','background:none;border:none;color:#f44336;cursor:pointer;font-size:.72rem;','✕ Annuler');
+    bAnnuler.onclick=()=>annulerCampagne(c);
+    actions.appendChild(bCharger); actions.appendChild(bAnnuler);
+    carte.appendChild(actions);
+    box.appendChild(carte);
+  });
+  passees.forEach(c=>{
+    const ligne=el('div','display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:.72rem;color:#8a5a3a;padding:2px 4px;');
+    const txt=(STATUTS_CAMPAGNE[c.statut]||c.statut)+' — '+dateCampagne(c.heureISO)+' — '+libelleGroupe(c.groupeId)+(c.note?' — '+c.note:'');
+    ligne.appendChild(el('span',c.statut==='lancee'?'':'color:#ff9800;',txt));
+    if(c.statut!=='lancement'){
+      const b=el('button','background:none;border:none;color:#5c3317;cursor:pointer;font-size:.72rem;flex-shrink:0;','✕');
+      b.title='Retirer de l\'historique'; b.onclick=()=>annulerCampagne(c);
+      ligne.appendChild(b);
+    }
+    box.appendChild(ligne);
+  });
+  if(prog.length){
+    const cible=new Date(prog[0].heureISO);
+    const maj=()=>{
+      const cd=document.getElementById('campagne-countdown'); if(!cd) return;
+      const r=cible-new Date();
+      if(r<=0){ cd.textContent='⏰ Lancement en cours...'; return; }
+      const j=Math.floor(r/86400000), h=Math.floor(r%86400000/3600000), m=Math.floor(r%3600000/60000), s=Math.floor(r%60000/1000);
+      cd.textContent='⏰ dans '+(j?j+' j ':'')+(j||h?h+' h ':'')+m+' min'+(j?'':' '+String(s).padStart(2,'0')+' s');
+    };
+    maj(); countdownInterval=setInterval(maj,1000);
+  }
+}
 
-  if(countdownInterval) clearInterval(countdownInterval);
-  countdownInterval = setInterval(()=>{
-    const r=cible-new Date();
-    if(r<=0){ clearInterval(countdownInterval); countdownInterval=null; status.textContent='⏰ Lancement en cours...'; return; }
-    status.textContent='⏰ Vente à '+heure+' — dans '+Math.floor(r/60000)+'min '+Math.floor((r%60000)/1000)+'s';
-  },1000);
+function chargerArchives() {
+  authFetch('/api/archives').then(r=>r.json()).then(renderArchives).catch(()=>{});
+}
+function renderArchives(liste) {
+  const box=document.getElementById('archives-liste');
+  if(!box) return;
+  box.innerHTML='';
+  if(!Array.isArray(liste) || liste.length===0){ box.appendChild(el('div','font-size:.75rem;color:#8a5a3a;font-style:italic;','Aucune vente archivée')); return; }
+  liste.forEach(a=>{
+    const ligne=el('div','display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:.75rem;color:#c9956a;');
+    const t=a.illisible ? a.fichier+' (illisible)' : (a.dateVente?dateCampagne(a.dateVente):a.fichier)+' — '+a.nbCommandes+' cmd, '+a.nbVins+' vin(s)';
+    const span=el('span','',t); if(a.vins) span.title=a.vins.join('\n');
+    ligne.appendChild(span);
+    if(!a.illisible){
+      const b=el('button','background:none;border:1px solid #5c3317;color:#c9956a;border-radius:6px;padding:2px 8px;cursor:pointer;font-size:.72rem;flex-shrink:0;','📥 CSV');
+      b.onclick=()=>window.open('/api/archives/'+encodeURIComponent(a.fichier)+'/export?token='+encodeURIComponent(authToken),'_blank');
+      ligne.appendChild(b);
+    }
+    box.appendChild(ligne);
+  });
 }
 
 function reconnecterWhatsApp() {
@@ -1312,6 +1415,8 @@ function chargerGroupes() {
 }
 
 function afficherGroupeActif() {
+  remplirSelectGroupeCampagne();
+  renderCampagnes();
   const label = document.getElementById('groupe-actif-label');
   if (!label) return;
   const found = groupesDisponibles.find(g => g.id === groupeActifId);

@@ -18,6 +18,7 @@ const { numeroDepuisJid, numeroAuteur, correspondanceLid, texteDe, extraireEditi
 const { dechiffrerSecretMessage } = require('./secret-msg');
 const { analyserMessageIA, iaActivee, IA_MAX_APPELS_PAR_VENTE } = require('./ia');
 const { reglagesParDefaut, normaliserReglages, remplirModele } = require('./messages');
+const { preparerVins, validerNouvelleCampagne, creerCampagne, choisirCampagnesDues, elaguer, normaliserAuChargement } = require('./campagnes');
 
 // Le serveur Railway tourne en UTC : toujours formater les heures en heure belge
 const FUSEAU = 'Europe/Brussels';
@@ -70,6 +71,8 @@ const DATA_FILE = path.join(STATE_DIR, 'vente_en_cours.json');
 const CLIENTS_FILE = path.join(STATE_DIR, 'clients_odoo.json');
 const STICKER_FILE = path.join(STATE_DIR, 'sticker_soldout.webp');
 const REGLAGES_FILE = path.join(STATE_DIR, 'reglages.json');
+const CAMPAGNES_FILE = path.join(STATE_DIR, 'campagnes.json');
+const ARCHIVES_DIR = path.join(STATE_DIR, 'archives');
 const DELAI_MERCI = 20000;
 
 const TAGS_TYPE = { rouge: 'ROUGE', blanc: 'BLANC', rose: 'ROSE', orange: 'ORANGE', petillant: 'PETILLANT' };
@@ -511,65 +514,134 @@ async function sequenceSoldOut() {
   }, DELAI_MERCI);
 }
 
-// ---------- PROGRAMMATION VENTE COTE SERVEUR ----------
-let timerProgrammation = null;
-let programmationHeure = null;
-let programmationData = null;
-
-function annulerProgrammationServeur() {
-  if (timerProgrammation) { clearTimeout(timerProgrammation); timerProgrammation = null; }
-  programmationHeure = null;
-  programmationData = null;
-  io.emit('programmation_status', null);
+// ---------- DEMARRAGE D'UNE VENTE (manuel ou campagne programmee) ----------
+// Une seule vente a la fois : si une vente tourne encore, elle est cloturee (sans message
+// dans le groupe). La vente precedente est toujours archivee avant d'etre ecrasee, pour ne
+// jamais perdre ses commandes (export CSV depuis le dashboard, onglet Campagnes).
+function archiverVente(etat) {
+  if (!etat || !Array.isArray(etat.vins) || etat.vins.length === 0) return null;
+  try {
+    fs.mkdirSync(ARCHIVES_DIR, { recursive: true });
+    const nom = 'vente_' + String(etat.dateVente || new Date().toISOString()).replace(/[:.]/g, '-') + '.json';
+    fs.writeFileSync(path.join(ARCHIVES_DIR, nom), JSON.stringify({ ...etat, venteActive: false, archiveeLe: new Date().toISOString() }, null, 2));
+    console.log('Vente precedente archivee : ' + nom + ' (' + (etat.commandes || []).length + ' commandes)');
+    return nom;
+  } catch (e) { console.log('Archivage impossible :', e.message); return null; }
 }
 
-function programmerVenteServeur(heureISO, texteLibre, texteFin, vins) {
-  annulerProgrammationServeur();
-  const cible = new Date(heureISO);
-  const delaiMs = cible - Date.now();
-  if (delaiMs <= 0) return { error: 'Heure déjà passée' };
-
-  programmationHeure = heureISO;
-  programmationData = { texteLibre, texteFin, vins };
-  io.emit('programmation_status', { heureISO });
-
-  timerProgrammation = setTimeout(async () => {
-    timerProgrammation = null;
-    programmationHeure = null;
-    programmationData = null;
-    io.emit('programmation_status', null);
-
-    const vinsAvecLettres = vins.map((vin, i) => ({
-      lettre: String.fromCharCode(65 + i),
-      nom: vin.nom || '', prix: vin.prix || '', type: vin.type || '',
-      contenant: vin.contenant || 'bouteille',
-      stock: parseInt(vin.stock) || 0, stockRestant: parseInt(vin.stock) || 0,
-      min: parseInt(vin.min) || 1, max: parseInt(vin.max) || null, odooId: vin.odooId || null
-    }));
-
-    // B6 : conserver le groupe actif avant le reset (etatInitial remet groupeActifId a null)
-    const groupeAvantReset = groupeActif();
-    state = etatInitial();
-    state.groupeActifId = groupeAvantReset || null;
-    state.texteLibre = texteLibre || '';
-    state.texteFin = (typeof texteFin === 'string') ? texteFin : TEXTE_FIN_DEFAUT;
-    state.vins = vinsAvecLettres;
-    state.venteActive = true;
-    state.dateVente = new Date().toISOString();
-    state.heureDebut = Date.now();
-    sauvegarderEtat();
-    io.emit('update', state);
-
-    try {
-      await sock.sendMessage(groupeActif(), { text: construireMessageVente() });
-      console.log('\nVente programmee lancee : ' + vinsAvecLettres.length + ' vins vers ' + groupeActif());
-      io.emit('vente_lancee_auto');
-    } catch (e) { console.log('Erreur envoi vente programmee :', e.message); }
-  }, delaiMs);
-
-  console.log('Vente programmee a ' + cible.toLocaleTimeString('fr-BE', { timeZone: FUSEAU }) + ' (dans ' + Math.round(delaiMs / 60000) + ' min)');
-  return { ok: true, heureISO };
+async function demarrerVente({ texteLibre, texteFin, vins, groupeId }) {
+  const venteCloturee = !!state.venteActive;
+  if (venteCloturee) console.log('Vente en cours cloturee automatiquement avant le lancement suivant');
+  state.venteActive = false;
+  const archive = archiverVente(state);
+  state = etatInitial();
+  // B6 : le groupe est fixe par l'appelant (groupe actif ou groupe de la campagne)
+  state.groupeActifId = groupeId || null;
+  state.texteLibre = texteLibre || '';
+  state.texteFin = (typeof texteFin === 'string') ? texteFin : TEXTE_FIN_DEFAUT;
+  state.vins = preparerVins(vins);
+  state.venteActive = true;
+  state.dateVente = new Date().toISOString();
+  state.heureDebut = Date.now();
+  sauvegarderEtat();
+  io.emit('update', state);
+  io.emit('archives', listerArchives());
+  try {
+    const sendResult = await sock.sendMessage(groupeActif(), { text: construireMessageVente() });
+    console.log('\nVente demarree : ' + state.vins.length + ' vins vers ' + groupeActif());
+    console.log('sendMessage result key:', sendResult?.key?.id?.substring(0, 10) || 'null/undefined');
+    return { envoye: true, venteCloturee, archive };
+  } catch (e) {
+    console.log('===== DETAIL ERREUR ENVOI =====');
+    console.log('message :', e && e.message);
+    console.log('name    :', e && e.name);
+    console.log('stack   :', e && e.stack);
+    console.log('===============================');
+    return { envoye: false, venteCloturee, archive, erreur: e && e.message };
+  }
 }
+
+// ---------- ARCHIVES DES VENTES PASSEES ----------
+function listerArchives() {
+  try {
+    return fs.readdirSync(ARCHIVES_DIR).filter(f => /^vente_[\w-]+\.json$/.test(f)).sort().reverse().slice(0, 50).map(f => {
+      try {
+        const e = JSON.parse(fs.readFileSync(path.join(ARCHIVES_DIR, f), 'utf8'));
+        return { fichier: f, dateVente: e.dateVente, nbVins: (e.vins || []).length, nbCommandes: (e.commandes || []).length,
+                 vins: (e.vins || []).map(v => v.lettre + '. ' + v.nom) };
+      } catch { return { fichier: f, illisible: true }; }
+    });
+  } catch { return []; }
+}
+
+// ---------- CAMPAGNES DE VENTES PROGRAMMEES ----------
+// Enregistrees sur le volume (survivent aux redeploiements). Un controle toutes les 15 s
+// lance la campagne dont l'heure est arrivee (pas de setTimeout long : limite a 24,8 jours
+// et perdu au redemarrage). Regles : campagnes.js.
+function chargerCampagnes() {
+  if (fs.existsSync(CAMPAGNES_FILE)) {
+    try { return normaliserAuChargement(JSON.parse(fs.readFileSync(CAMPAGNES_FILE, 'utf8'))); }
+    catch (e) { console.log('Campagnes illisibles :', e.message); }
+  }
+  return [];
+}
+let campagnes = chargerCampagnes();
+function sauvegarderCampagnes() {
+  campagnes = elaguer(campagnes);
+  fs.writeFileSync(CAMPAGNES_FILE, JSON.stringify(campagnes, null, 2));
+  if (typeof io !== 'undefined') io.emit('campagnes', campagnes);
+}
+
+let lancementCampagneEnCours = false;
+let attenteWhatsAppSignalee = null;
+
+async function verifierCampagnes() {
+  if (lancementCampagneEnCours) return;
+  const { aLancer, ecartees } = choisirCampagnesDues(campagnes, Date.now());
+  for (const { campagne, note } of ecartees) {
+    campagne.statut = 'manquee'; campagne.note = note;
+    console.log('Campagne ' + campagne.id + ' (' + campagne.heureISO + ') non lancee : ' + note);
+  }
+  if (ecartees.length) sauvegarderCampagnes();
+  if (!aLancer) return;
+  // WhatsApp pas pret : on reessaie au prochain controle, jusqu'a la fin du delai de grace
+  if (!sock || !waConnecte) {
+    if (attenteWhatsAppSignalee !== aLancer.id) {
+      attenteWhatsAppSignalee = aLancer.id;
+      console.log('Campagne ' + aLancer.id + ' due mais WhatsApp non connecte : nouvel essai toutes les 15 s');
+    }
+    return;
+  }
+  const groupesValides = GROUPES_DISPONIBLES.map(g => g.id);
+  if (!groupesValides.includes(aLancer.groupeId)) {
+    aLancer.statut = 'echec'; aLancer.note = 'Groupe WhatsApp plus configuré dans Railway';
+    sauvegarderCampagnes();
+    return;
+  }
+  lancementCampagneEnCours = true;
+  aLancer.statut = 'lancement';
+  sauvegarderCampagnes();
+  try {
+    const r = await demarrerVente({
+      texteLibre: aLancer.texteLibre,
+      texteFin: aLancer.texteFin === null ? undefined : aLancer.texteFin,
+      vins: aLancer.vins, groupeId: aLancer.groupeId
+    });
+    aLancer.statut = 'lancee';
+    aLancer.lanceLe = new Date().toISOString();
+    aLancer.note = [r.venteCloturee ? 'Vente précédente clôturée' : '', r.envoye ? '' : '⚠️ annonce non envoyée'].filter(Boolean).join(' — ');
+    const g = GROUPES_DISPONIBLES.find(x => x.id === aLancer.groupeId);
+    console.log('Campagne ' + aLancer.id + ' lancee (' + (g ? g.label : aLancer.groupeId) + ')');
+    io.emit('vente_lancee_auto', { campagneId: aLancer.id, envoye: r.envoye, venteCloturee: r.venteCloturee });
+  } catch (e) {
+    aLancer.statut = 'echec'; aLancer.note = 'Erreur au lancement : ' + (e && e.message);
+    console.log('Erreur lancement campagne :', e && e.message);
+  } finally {
+    lancementCampagneEnCours = false;
+    sauvegarderCampagnes();
+  }
+}
+setInterval(() => { verifierCampagnes().catch(e => console.log('verifierCampagnes :', e && e.message)); }, 15000);
 
 // ---------- ANALYSE IA D'UN MESSAGE NON PARSE (Phase 1 : observation seule) ----------
 // Appele quand le regex echoue. Non bloquant, jamais d'envoi WhatsApp.
@@ -767,7 +839,7 @@ io.on('connection', socket => {
   else if (waConnecte) socket.emit('whatsapp_ready');
   else socket.emit('whatsapp_disconnected');
   socket.emit('update', state);
-  if (programmationHeure) socket.emit('programmation_status', { heureISO: programmationHeure });
+  socket.emit('campagnes', campagnes);
 });
 
 function requireAuth(req, res, next) {
@@ -909,55 +981,47 @@ app.delete('/api/clients/:numero', requireAuth, (req, res) => {
 app.post('/api/nouvelle-vente', requireAuth, async (req, res) => {
   const { texteLibre, texteFin, vins } = req.body;
   if (!vins || vins.length === 0) return res.status(400).json({ error: 'Aucun vin defini' });
-  const vinsAvecLettres = vins.map((vin, i) => ({
-    lettre: String.fromCharCode(65 + i),
-    nom: vin.nom || '', prix: vin.prix || '', type: vin.type || '',
-    contenant: vin.contenant || 'bouteille',
-    stock: parseInt(vin.stock) || 0, stockRestant: parseInt(vin.stock) || 0,
-    min: parseInt(vin.min) || 1, max: parseInt(vin.max) || null, odooId: vin.odooId || null
-  }));
-  // B6 : conserver le groupe actif avant le reset (etatInitial remet groupeActifId a null)
-  const groupeAvantReset = groupeActif();
-  state = etatInitial();
-  state.groupeActifId = groupeAvantReset || null;
-  state.texteLibre = texteLibre || '';
-  state.texteFin = (typeof texteFin === 'string') ? texteFin : TEXTE_FIN_DEFAUT;
-  state.vins = vinsAvecLettres;
-  state.venteActive = true;
-  state.dateVente = new Date().toISOString();
-  state.heureDebut = Date.now();
-  sauvegarderEtat();
-  io.emit('update', state);
-  try {
-    const sendResult = await sock.sendMessage(groupeActif(), { text: construireMessageVente() });
-    console.log('\nVente demarree : ' + vinsAvecLettres.length + ' vins vers ' + groupeActif());
-    console.log('sendMessage result key:', sendResult?.key?.id?.substring(0, 10) || 'null/undefined');
-    res.json({ ok: true });
-  } catch (e) {
-    console.log('===== DETAIL ERREUR ENVOI =====');
-    console.log('message :', e && e.message);
-    console.log('name    :', e && e.name);
-    console.log('stack   :', e && e.stack);
-    console.log('===============================');
-    res.json({ ok: true, warning: 'Vente demarree mais message non envoye' });
-  }
+  // B6 : la vente part dans le groupe actif selectionne dans le dashboard
+  const r = await demarrerVente({ texteLibre, texteFin, vins, groupeId: groupeActif() });
+  if (r.envoye) res.json({ ok: true, venteCloturee: r.venteCloturee });
+  else res.json({ ok: true, venteCloturee: r.venteCloturee, warning: 'Vente demarree mais message non envoye' });
 });
 
-app.post('/api/programmer-vente', requireAuth, (req, res) => {
-  const { heureISO, texteLibre, texteFin, vins } = req.body;
-  if (!heureISO || !vins || vins.length === 0) return res.status(400).json({ error: 'Invalide' });
-  const result = programmerVenteServeur(heureISO, texteLibre, texteFin, vins);
-  if (result.error) return res.status(400).json(result);
-  res.json(result);
+// Campagnes programmees : liste, creation, annulation
+app.get('/api/campagnes', requireAuth, (req, res) => res.json(campagnes));
+
+app.post('/api/campagnes', requireAuth, (req, res) => {
+  const demande = req.body || {};
+  const v = validerNouvelleCampagne(demande, campagnes, GROUPES_DISPONIBLES.map(g => g.id), Date.now());
+  if (v.error) return res.status(400).json(v);
+  const c = creerCampagne(demande, Date.now(), Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+  campagnes.push(c);
+  sauvegarderCampagnes();
+  const g = GROUPES_DISPONIBLES.find(x => x.id === c.groupeId);
+  console.log('Campagne programmee : ' + c.heureISO + ' -> ' + (g ? g.label : c.groupeId) + ' (' + c.vins.length + ' vins)');
+  res.json({ ok: true, campagne: c });
 });
 
-app.post('/api/annuler-programmation', requireAuth, (req, res) => {
-  annulerProgrammationServeur();
+app.delete('/api/campagnes/:id', requireAuth, (req, res) => {
+  const c = campagnes.find(x => x.id === req.params.id);
+  if (!c) return res.status(404).json({ error: 'Campagne introuvable' });
+  if (c.statut === 'lancement') return res.status(409).json({ error: 'Lancement en cours' });
+  campagnes = campagnes.filter(x => x.id !== c.id);
+  sauvegarderCampagnes();
+  console.log('Campagne ' + c.id + ' supprimee (' + c.statut + ')');
   res.json({ ok: true });
 });
 
-app.get('/api/programmation', requireAuth, (req, res) => {
-  res.json(programmationHeure ? { heureISO: programmationHeure } : null);
+// Ventes passees archivees (une par lancement)
+app.get('/api/archives', requireAuth, (req, res) => res.json(listerArchives()));
+
+app.get('/api/archives/:fichier/export', requireAuth, (req, res) => {
+  const f = req.params.fichier;
+  if (!/^vente_[\w-]+\.json$/.test(f)) return res.status(400).json({ error: 'Nom invalide' });
+  let etat;
+  try { etat = JSON.parse(fs.readFileSync(path.join(ARCHIVES_DIR, f), 'utf8')); }
+  catch { return res.status(404).json({ error: 'Archive introuvable' }); }
+  envoyerCSV(res, etat);
 });
 
 app.post('/api/stopper', requireAuth, (req, res) => {
@@ -1118,13 +1182,15 @@ app.patch('/api/commande/:index/suspect', requireAuth, (req, res) => {
   res.json({ ok: true, suspect: state.commandes[idx].suspect });
 });
 
-app.get('/api/export', requireAuth, (req, res) => {
+app.get('/api/export', requireAuth, (req, res) => envoyerCSV(res, state));
+
+function envoyerCSV(res, etat) {
   const map = {};
-  for (const cmd of state.commandes) {
+  for (const cmd of etat.commandes || []) {
     for (const ligne of cmd.lignes) {
       const key = cmd.numero + '|' + ligne.lettre;
       if (!map[key]) {
-        const vin = state.vins.find(v => v.lettre === ligne.lettre);
+        const vin = (etat.vins || []).find(v => v.lettre === ligne.lettre);
         const cl = clientsOdoo[cmd.numero] || {};
         map[key] = {
           odooClientId: cmd.odoo_client_id || cl.odoo_id || '',
@@ -1132,7 +1198,7 @@ app.get('/api/export', requireAuth, (req, res) => {
           lettre: ligne.lettre, type: vin ? (vin.type || '') : '',
           vinNom: vin ? vin.nom : '', odooProduittId: vin ? (vin.odooId || '') : '',
           qteTotal: 0, prix: vin ? vin.prix : '', contenant: vin ? vin.contenant : '',
-          date: state.dateVente.slice(0, 10)
+          date: String(etat.dateVente || '').slice(0, 10)
         };
       }
       map[key].qteTotal += ligne.qte;
@@ -1149,9 +1215,9 @@ app.get('/api/export', requireAuth, (req, res) => {
     .map(v => '"' + String(v).replace(/"/g, '""') + '"').join(',')
   ).join('\r\n');
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="vente_' + state.dateVente.slice(0, 10) + '.csv"');
+  res.setHeader('Content-Disposition', 'attachment; filename="vente_' + String(etat.dateVente || '').slice(0, 10) + '.csv"');
   res.send(csv);
-});
+}
 
 setInterval(() => {
   if (!state.venteActive) return;
