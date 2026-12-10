@@ -224,7 +224,7 @@
         <button class="btn btn-stop" onclick="stopperVente()">⏹ Stopper la vente</button>
         <div style="margin-top:8px;display:grid;grid-template-columns:1fr 1fr;gap:8px;">
           <button class="btn btn-export" style="margin-top:0" onclick="exporterCSV()">📥 Export CSV</button>
-          <button class="btn" style="margin-top:0;background:#7b1fa2;color:white;" onclick="creerSalesOrders()">🔗 Créer SO Odoo</button>
+          <button class="btn" style="margin-top:0;background:#7b1fa2;color:white;" onclick="creerSalesOrders(this)">🔗 Créer SO Odoo</button>
         </div>
         <button onclick="syncClientsOdoo()" style="width:100%;margin-top:8px;padding:6px;border-radius:6px;border:1px solid #5c3317;background:none;color:#c9956a;cursor:pointer;font-size:.78rem;">🔄 Synchroniser clients Odoo</button>
         <div id="sync-status" style="font-size:.75rem;color:#5c3317;margin-top:4px;display:none;"></div>
@@ -1272,13 +1272,21 @@ function renderArchives(liste) {
   if(!Array.isArray(liste) || liste.length===0){ box.appendChild(el('div','font-size:.75rem;color:#8a5a3a;font-style:italic;','Aucune vente archivée')); return; }
   liste.forEach(a=>{
     const ligne=el('div','display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:.75rem;color:#c9956a;');
-    const t=a.illisible ? a.fichier+' (illisible)' : (a.dateVente?dateCampagne(a.dateVente):a.fichier)+' — '+a.nbCommandes+' cmd, '+a.nbVins+' vin(s)';
+    const soFaits=(a.odooCreations||[]).length>0;
+    const t=a.illisible ? a.fichier+' (illisible)' : (a.dateVente?dateCampagne(a.dateVente):a.fichier)+' — '+a.nbCommandes+' cmd, '+a.nbVins+' vin(s)'+(soFaits?' — ✅ SO créés':'');
     const span=el('span','',t); if(a.vins) span.title=a.vins.join('\n');
     ligne.appendChild(span);
     if(!a.illisible){
-      const b=el('button','background:none;border:1px solid #5c3317;color:#c9956a;border-radius:6px;padding:2px 8px;cursor:pointer;font-size:.72rem;flex-shrink:0;','📥 CSV');
+      const btns=el('div','display:flex;gap:4px;flex-shrink:0;');
+      const b=el('button','background:none;border:1px solid #5c3317;color:#c9956a;border-radius:6px;padding:2px 8px;cursor:pointer;font-size:.72rem;','📥 CSV');
       b.onclick=()=>window.open('/api/archives/'+encodeURIComponent(a.fichier)+'/export?token='+encodeURIComponent(authToken),'_blank');
-      ligne.appendChild(b);
+      btns.appendChild(b);
+      if(a.nbCommandes>0){
+        const bo=el('button','background:none;border:1px solid '+(soFaits?'#5c3317':'#7b1fa2')+';color:'+(soFaits?'#8a5a3a':'#ce93d8')+';border-radius:6px;padding:2px 8px;cursor:pointer;font-size:.72rem;','🔗 SO Odoo');
+        bo.onclick=()=>creerSalesOrders(bo, a.fichier);
+        btns.appendChild(bo);
+      }
+      ligne.appendChild(btns);
     }
     box.appendChild(ligne);
   });
@@ -1365,17 +1373,24 @@ function selectionnerProduit(idx, odooId, nom, prix) {
   renderVins();
 }
 
-async function creerSalesOrders() {
-  const btn = event.target;   // a capturer avant tout await
+// btn : le bouton cliqué ; fichierArchive : vide = vente en cours, sinon vente archivée
+async function creerSalesOrders(btn, fichierArchive) {
+  const base = fichierArchive ? '/api/archives/'+encodeURIComponent(fichierArchive) : '/api/odoo';
+  const libelleBtn = btn.textContent;
 
   // Apercu : qui sera rattache a une fiche existante, qui sera cree, qui est ignore
   let ap;
-  try { ap = await authFetch('/api/odoo/apercu-orders').then(r=>r.json()); }
+  try { ap = await authFetch(base+'/apercu-orders').then(r=>r.json()); }
   catch(e) { return alert('Aperçu impossible : '+e.message); }
   if(!ap || ap.error) return alert('Aperçu impossible : '+((ap&&ap.error)||'inconnue'));
   const ligne = c => '   • '+(c.nom||'(sans nom)')+' (+'+c.numero+')';
   const nbSO = ap.total - ap.aAssocier.length;
-  let txt = 'Créer '+nbSO+' Sales Order(s) dans Odoo ?\n\n'
+  let txt = '';
+  if(fichierArchive) txt += '📦 VENTE ARCHIVÉE du '+(ap.dateVente?dateCampagne(ap.dateVente):'?')+'\n\n';
+  if(ap.dejaCrees && ap.dejaCrees.length) txt += '⚠️ ATTENTION : Sales Orders DÉJÀ créés pour cette vente le '
+    + ap.dejaCrees.map(c=>dateCampagne(c.le)+' ('+c.ok+' SO)').join(', ')
+    + '.\nRecommencer créera des DOUBLONS dans Odoo.\n\n';
+  txt += 'Créer '+nbSO+' Sales Order(s) dans Odoo ?\n\n'
     + '✅ '+ap.existants+' client(s) avec une fiche Odoo existante\n';
   if(ap.nouveaux.length) txt += '\n🆕 '+ap.nouveaux.length+' NOUVEAU(X) client(s) : fiche Odoo créée + message WhatsApp de bienvenue\n'
     + ap.nouveaux.map(ligne).join('\n')+'\n';
@@ -1387,8 +1402,8 @@ async function creerSalesOrders() {
 
   btn.disabled=true; btn.textContent='⏳ Création en cours...';
 
-  authFetch('/api/odoo/creer-orders',{method:'POST'}).then(r=>r.json()).then(d=>{
-    btn.disabled=false; btn.textContent='🔗 Créer SO Odoo';
+  authFetch(base+'/creer-orders',{method:'POST'}).then(r=>r.json()).then(d=>{
+    btn.disabled=false; btn.textContent=libelleBtn;
     if(!d.ok){ alert('Erreur : '+(d.error||'inconnue')); return; }
 
     const ok = d.resultats.filter(r=>r.status==='ok');
@@ -1399,7 +1414,7 @@ async function creerSalesOrders() {
     if(erreurs.length>0) msg += '\n\n⚠️ '+erreurs.length+' erreur(s) :\n'+erreurs.map(e=>e.nom+' : '+e.message).join('\n');
     if(ignores.length>0) msg += '\n\n⛔ '+ignores.length+' ignoré(s) (numéro non identifié) :\n'+ignores.map(e=>(e.nom||'')+' +'+e.numero).join('\n');
     alert(msg);
-  }).catch(e=>{ btn.disabled=false; btn.textContent='🔗 Créer SO Odoo'; alert('Erreur : '+e.message); });
+  }).catch(e=>{ btn.disabled=false; btn.textContent=libelleBtn; alert('Erreur : '+e.message); });
 }
 
 // ── SÉLECTEUR DE GROUPE ──────────────────────────────────────

@@ -194,11 +194,13 @@ async function construireCacheClients() {
   }
 }
 
-async function creerSalesOrder(clientOdooId, nomClient, lignes, vins) {
+async function creerSalesOrder(clientOdooId, nomClient, lignes, vins, dateVente) {
   try {
+    // date de la vente (et non du jour de creation) : utile pour une vente archivee
+    const d = dateVente ? new Date(dateVente) : new Date();
     const orderId = await odooExecute('sale.order', 'create', [{
       partner_id: clientOdooId,
-      note: 'Commande Wine Cellar vente flash du ' + new Date().toLocaleDateString('fr-BE', { timeZone: FUSEAU })
+      note: 'Commande Wine Cellar vente flash du ' + (isNaN(d) ? new Date() : d).toLocaleDateString('fr-BE', { timeZone: FUSEAU })
     }]);
     for (const ligne of lignes) {
       const vin = vins.find(v => v.lettre === ligne.lettre);
@@ -568,7 +570,7 @@ function listerArchives() {
       try {
         const e = JSON.parse(fs.readFileSync(path.join(ARCHIVES_DIR, f), 'utf8'));
         return { fichier: f, dateVente: e.dateVente, nbVins: (e.vins || []).length, nbCommandes: (e.commandes || []).length,
-                 vins: (e.vins || []).map(v => v.lettre + '. ' + v.nom) };
+                 vins: (e.vins || []).map(v => v.lettre + '. ' + v.nom), odooCreations: e.odooCreations || [] };
       } catch { return { fichier: f, illisible: true }; }
     });
   } catch { return []; }
@@ -876,9 +878,9 @@ app.post('/api/odoo/sync-clients', requireAuth, async (req, res) => {
 // Priorite : fiche choisie a la main (commande manuelle) > fiche du vrai numero
 // dans le cache Odoo > fiche memorisee sur la commande. Un identifiant anonyme
 // n'est jamais rattache ni cree : statut 'a_associer'.
-function preparerOrders() {
+function preparerOrders(etat = state) {
   const map = {};
-  for (const cmd of state.commandes) {
+  for (const cmd of etat.commandes || []) {
     const c = map[cmd.numero] || (map[cmd.numero] = {
       numero: cmd.numero, nom: '', idManuel: null, idCommande: null, anonyme: false, lignesConsolid: {}
     });
@@ -900,35 +902,51 @@ function preparerOrders() {
 }
 
 // Apercu avant creation : affiche dans la confirmation du dashboard
-app.get('/api/odoo/apercu-orders', requireAuth, (req, res) => {
-  const clients = preparerOrders();
+function apercuOrders(etat) {
+  const clients = preparerOrders(etat);
   const resume = c => ({ numero: c.numero, nom: c.nom || '' });
-  res.json({
+  return {
+    dateVente: etat.dateVente || null,
+    // creations deja faites pour cette vente : le dashboard previent (risque de doublons Odoo)
+    dejaCrees: etat.odooCreations || [],
     total: clients.length,
     existants: clients.filter(c => c.statut === 'existant').length,
     nouveaux: clients.filter(c => c.statut === 'nouveau').map(resume),
     aAssocier: clients.filter(c => c.statut === 'a_associer').map(resume)
-  });
-});
+  };
+}
+app.get('/api/odoo/apercu-orders', requireAuth, (req, res) => res.json(apercuOrders(state)));
 
 let creationOrdersEnCours = false;   // anti double-clic
 
-app.post('/api/odoo/creer-orders', requireAuth, async (req, res) => {
-  if (state.commandes.length === 0) return res.status(400).json({ error: 'Aucune commande' });
+// enregistrer(etat) persiste la trace de creation (etat courant ou fichier d'archive)
+async function routeCreerOrders(res, etat, enregistrer) {
+  if (!etat.commandes || etat.commandes.length === 0) return res.status(400).json({ error: 'Aucune commande' });
   if (creationOrdersEnCours) return res.status(409).json({ error: 'Creation deja en cours' });
   creationOrdersEnCours = true;
   try {
-    res.json({ ok: true, resultats: await creerOrdersOdoo() });
+    const resultats = await creerOrdersOdoo(etat);
+    etat.odooCreations = etat.odooCreations || [];
+    etat.odooCreations.push({
+      le: new Date().toISOString(),
+      ok: resultats.filter(r => r.status === 'ok').length,
+      erreurs: resultats.filter(r => r.status === 'erreur').length
+    });
+    try { enregistrer(etat); } catch (e) { console.log('Trace creation SO non enregistree :', e.message); }
+    res.json({ ok: true, resultats });
   } catch (e) {
     res.status(500).json({ error: e.message });
   } finally {
     creationOrdersEnCours = false;
   }
-});
+}
 
-async function creerOrdersOdoo() {
+app.post('/api/odoo/creer-orders', requireAuth, (req, res) =>
+  routeCreerOrders(res, state, () => { sauvegarderEtat(); io.emit('update', state); }));
+
+async function creerOrdersOdoo(etat = state) {
   const resultats = [];
-  for (const client of preparerOrders()) {
+  for (const client of preparerOrders(etat)) {
     const numero = client.numero;
     if (client.statut === 'a_associer') {
       resultats.push({ numero, nom: client.nom, status: 'a_associer',
@@ -957,7 +975,7 @@ async function creerOrdersOdoo() {
       }
     }
     const lignes = Object.values(client.lignesConsolid);
-    const orderId = await creerSalesOrder(odooIdFinal, client.nom, lignes, state.vins);
+    const orderId = await creerSalesOrder(odooIdFinal, client.nom, lignes, etat.vins || [], etat.dateVente);
     if (orderId) { resultats.push({ numero, nom: client.nom, status: 'ok', orderId }); console.log('SO cree pour ' + client.nom + ' : SO#' + orderId); }
     else resultats.push({ numero, nom: client.nom, status: 'erreur', message: 'Erreur creation SO' });
   }
@@ -1015,13 +1033,30 @@ app.delete('/api/campagnes/:id', requireAuth, (req, res) => {
 // Ventes passees archivees (une par lancement)
 app.get('/api/archives', requireAuth, (req, res) => res.json(listerArchives()));
 
-app.get('/api/archives/:fichier/export', requireAuth, (req, res) => {
+// Lit une archive ; repond 400/404 et retourne null si le nom est invalide ou absent.
+function lireArchive(req, res) {
   const f = req.params.fichier;
-  if (!/^vente_[\w-]+\.json$/.test(f)) return res.status(400).json({ error: 'Nom invalide' });
-  let etat;
-  try { etat = JSON.parse(fs.readFileSync(path.join(ARCHIVES_DIR, f), 'utf8')); }
-  catch { return res.status(404).json({ error: 'Archive introuvable' }); }
-  envoyerCSV(res, etat);
+  if (!/^vente_[\w-]+\.json$/.test(f)) { res.status(400).json({ error: 'Nom invalide' }); return null; }
+  const chemin = path.join(ARCHIVES_DIR, f);
+  try { return { chemin, etat: JSON.parse(fs.readFileSync(chemin, 'utf8')) }; }
+  catch { res.status(404).json({ error: 'Archive introuvable' }); return null; }
+}
+
+app.get('/api/archives/:fichier/export', requireAuth, (req, res) => {
+  const a = lireArchive(req, res); if (a) envoyerCSV(res, a.etat);
+});
+
+// Sales Orders Odoo depuis une vente archivee (meme logique que la vente en cours)
+app.get('/api/archives/:fichier/apercu-orders', requireAuth, (req, res) => {
+  const a = lireArchive(req, res); if (a) res.json(apercuOrders(a.etat));
+});
+app.post('/api/archives/:fichier/creer-orders', requireAuth, (req, res) => {
+  const a = lireArchive(req, res); if (!a) return;
+  console.log('Creation SO depuis l\'archive ' + req.params.fichier);
+  routeCreerOrders(res, a.etat, etat => {
+    fs.writeFileSync(a.chemin, JSON.stringify(etat, null, 2));
+    io.emit('archives', listerArchives());
+  });
 });
 
 app.post('/api/stopper', requireAuth, (req, res) => {
