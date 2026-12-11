@@ -1768,6 +1768,12 @@ app.post('/api/reparer-numeros', requireAuth, async (req, res) => {
 });
 
 // ---------- RECONNEXION WHATSAPP ----------
+// Etat WhatsApp lu par le dashboard au chargement : filet de securite si le canal
+// temps reel (socket.io) n'a pas encore pousse l'etat.
+app.get('/api/whatsapp/statut', requireAuth, (req, res) => {
+  res.json({ connecte: waConnecte, qrEnAttente: !!dernierQrCode });
+});
+
 app.post('/api/whatsapp/reset', requireAuth, async (req, res) => {
   if (state.venteActive) {
     return res.status(400).json({ error: "Vente active : stoppez-la avant de reconnecter WhatsApp." });

@@ -441,7 +441,8 @@ function esc(s) {
 }
 
 document.getElementById('login-input').addEventListener('keydown',e=>{if(e.key==='Enter')login();});
-if(authToken) afficherDashboard();
+// (l'ouverture automatique du dashboard apres actualisation est tout en bas du script :
+// ici, les variables declarees plus loin — socket, state... — n'existent pas encore)
 
 // ── VINS (formulaire) ─────────────────────────────────────────
 let vins = [];
@@ -531,6 +532,19 @@ function afficherDashboard() {
 function initDashboard() {
   socket=io();
   authFetch('/api/etat').then(r=>r.json()).then(updateUI);
+  // Canal temps réel coupé => bandeau rouge (les commandes n'arrivent plus en direct).
+  // Au retour du canal, le serveur renvoie de lui-même l'état complet.
+  socket.on('connect', ()=>bandeauTempsReel(false));
+  socket.on('disconnect', ()=>bandeauTempsReel(true));
+  setTimeout(()=>{ if(!socket.connected) bandeauTempsReel(true); }, 10000);
+  // État WhatsApp lu aussi directement : filet si le temps réel tarde à répondre
+  authFetch('/api/whatsapp/statut').then(r=>r.json()).then(s=>{
+    const label=document.getElementById('wa-label'), dot=document.getElementById('wa-dot');
+    if(label.textContent!=='Connexion...') return;   // le temps réel a déjà répondu
+    if(s.connecte){ dot.className='dot active'; label.textContent='WhatsApp connecté ✓'; }
+    else if(s.qrEnAttente){ dot.className='dot waiting'; label.textContent='Scan QR...'; }
+    else { dot.className='dot sold'; label.textContent='Déconnecté'; }
+  }).catch(()=>{});
   chargerGroupes();
   socket.on('update', updateUI);
   socket.on('nouvelle_commande', c=>{ if(!state)return; ajouterLigneCmd(c,state.commandes.length,true); });
@@ -1568,6 +1582,25 @@ function enregistrerReglages() {
     }).catch(() => alert('Erreur réseau'))
     .finally(() => { btn.disabled = false; });
 }
+
+function bandeauTempsReel(visible) {
+  let b=document.getElementById('bandeau-temps-reel');
+  if(!visible){ if(b) b.remove(); return; }
+  if(b) return;
+  b=document.createElement('div');
+  b.id='bandeau-temps-reel';
+  b.style.cssText='position:fixed;top:0;left:0;right:0;z-index:998;background:#c62828;color:#fff;padding:10px 16px;text-align:center;font-weight:bold;cursor:pointer;';
+  b.textContent='⚠️ Mise à jour en direct coupée : les nouvelles commandes ne s\'affichent pas. Cliquez ici pour recharger la page.';
+  b.onclick=()=>location.reload();
+  document.body.appendChild(b);
+}
+
+// ── DÉMARRAGE ────────────────────────────────────────────────
+// Toujours en DERNIER : apres une actualisation (jeton deja en memoire), le dashboard
+// s'ouvre seulement une fois tout le script charge. Appele plus haut, il plantait
+// sur « socket » pas encore declare : etat bloque sur « Connexion... » et commandes
+// non recues en direct.
+if(authToken) afficherDashboard();
 
 </script>
 </body>
